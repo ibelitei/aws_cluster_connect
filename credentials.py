@@ -249,14 +249,38 @@ def _reportable_http_status(response) -> Optional[int]:
     return None
 
 
+# Fixed-vocabulary reason for an AccessDenied, derived from the service message without
+# ever reporting the message itself. Distinguishes a rejected MFA one-time code (for
+# example a code reused within its 30-second step) from a missing permission.
+_ACCESS_DENIED_REASONS = (
+    ("mfa_code_rejected", ("multifactorauthentication", "one time pass code", "mfa one time")),
+    ("explicit_deny", ("explicit deny",)),
+    ("not_authorized", ("is not authorized to perform",)),
+)
+_MAX_CLASSIFIED_MESSAGE = 4096
+
+
+def _access_denied_reason(error) -> str:
+    """One of mfa_code_rejected / explicit_deny / not_authorized / unclassified / unavailable."""
+    message = error.get("Message") if isinstance(error, dict) else None
+    if type(message) is not str or not message:
+        return "unavailable"
+    lowered = message[:_MAX_CLASSIFIED_MESSAGE].lower()
+    for reason, needles in _ACCESS_DENIED_REASONS:
+        if any(needle in lowered for needle in needles):
+            return reason
+    return "unclassified"
+
+
 def describe_aws_failure(exc) -> str:
     """
     Secret-free, fixed-vocabulary description of an SDK/STS failure.
 
     For a botocore ClientError (including modeled subclasses) it returns
-    "<Class> code=<code> operation=<operation>[ http=<status>]", where code and operation
-    are reported verbatim only when allowlisted (otherwise "unrecognized"/"unavailable")
-    and the HTTP status only when it is a valid integer. Every other exception, and any
+    "<Class> code=<code> operation=<operation>[ http=<status>][ reason=<reason>]", where code
+    and operation are reported verbatim only when allowlisted (otherwise "unrecognized"/
+    "unavailable") and the HTTP status only when it is a valid integer. For AccessDenied a
+    fixed-vocabulary reason is added (see _access_denied_reason); the message is never quoted. Every other exception, and any
     response that cannot be read safely, falls back to the exception class name. The
     exception message, the raw response (error message, request id, metadata), request
     parameters, credentials and MFA values are never included.
@@ -273,11 +297,14 @@ def describe_aws_failure(exc) -> str:
         operation = _reportable_token(getattr(exc, "operation_name", None),
                                       _REPORTABLE_STS_OPERATIONS)
         status = _reportable_http_status(response)
+        reason = _access_denied_reason(error) if code == "AccessDenied" else None
     except Exception:
         return name
     detail = f"{name} code={code} operation={operation}"
     if status is not None:
         detail += f" http={status}"
+    if reason is not None:
+        detail += f" reason={reason}"
     return detail
 
 

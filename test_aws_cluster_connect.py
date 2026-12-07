@@ -747,6 +747,19 @@ class ConnectToClusterTests(unittest.TestCase):
 # mfa.get_mfa_token — failure returns empty, no secret leakage
 # ===========================================================================
 class MfaTokenTests(unittest.TestCase):
+    # get_mfa_token keeps a one-time-use step record next to the shared credentials file;
+    # these tests point it at a throwaway directory and a fixed clock, so no real ~/.aws
+    # path is touched and nothing sleeps.
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        patches = (mock.patch.object(mfa_mod, "_state_directory", return_value=self._tmp.name),
+                   mock.patch.object(mfa_mod, "_now", return_value=1_800_000_015.0),
+                   mock.patch.object(mfa_mod, "_sleep", side_effect=AssertionError("unexpected wait")))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(self._tmp.cleanup)
+
     def test_success_returns_stripped_token(self):
         with mock.patch.object(mfa_mod.subprocess, "check_output",
                                return_value=b"123456\n"):
@@ -1142,8 +1155,11 @@ class StsFailureDescriptionTests(unittest.TestCase):
             for op in ("AssumeRole", "GetSessionToken"):
                 with self.subTest(code=code, op=op):
                     exc = ClientError(_sts_error_response(code, 400), op)
+                    # AccessDenied gains a fixed-vocabulary reason; the sentinel message
+                    # names MultiFactorAuthentication, so the reason is mfa_code_rejected.
+                    reason = " reason=mfa_code_rejected" if code == "AccessDenied" else ""
                     self.assertEqual(self._describe(exc),
-                                     f"ClientError code={code} operation={op} http=400")
+                                     f"ClientError code={code} operation={op} http=400{reason}")
 
     def test_modeled_client_error_subclass_keeps_its_class_name(self):
         exc = RegionDisabledException(_sts_error_response("RegionDisabledException", 403),
@@ -1185,7 +1201,8 @@ class StsFailureDescriptionTests(unittest.TestCase):
         for op, expected in cases:
             with self.subTest(op=op):
                 out = self._describe(ClientError({"Error": {"Code": "AccessDenied"}}, op))
-                self.assertEqual(out, f"ClientError code=AccessDenied operation={expected}")
+                self.assertEqual(out, f"ClientError code=AccessDenied operation={expected} "
+                                      "reason=unavailable")
 
     def test_http_status_must_be_a_real_int_in_range(self):
         class _SneakyInt(int):
@@ -1199,13 +1216,14 @@ class StsFailureDescriptionTests(unittest.TestCase):
             with self.subTest(status=status):
                 out = self._describe(ClientError(_sts_error_response("AccessDenied", status),
                                                  "AssumeRole"))
-                self.assertEqual(out, "ClientError code=AccessDenied operation=AssumeRole")
+                self.assertEqual(out, "ClientError code=AccessDenied operation=AssumeRole "
+                                      "reason=mfa_code_rejected")
         for status in (100, 403, 599):
             with self.subTest(status=status):
                 out = self._describe(ClientError(_sts_error_response("AccessDenied", status),
                                                  "AssumeRole"))
                 self.assertEqual(out, f"ClientError code=AccessDenied operation=AssumeRole "
-                                      f"http={status}")
+                                      f"http={status} reason=mfa_code_rejected")
         bad_metadata = {"Error": {"Code": "Throttling"}, "ResponseMetadata": "403"}
         self.assertEqual(self._describe(ClientError(bad_metadata, "AssumeRole")),
                          "ClientError code=Throttling operation=AssumeRole")
@@ -1236,7 +1254,7 @@ class StsFailureDescriptionTests(unittest.TestCase):
         hostile_client = type(f"Client Error {SECRET_KEY}", (ClientError,), {})
         self.assertEqual(
             self._describe(hostile_client(_sts_error_response("AccessDenied", 403), "AssumeRole")),
-            "ClientError code=AccessDenied operation=AssumeRole http=403")
+            "ClientError code=AccessDenied operation=AssumeRole http=403 reason=mfa_code_rejected")
 
     def test_unreadable_response_falls_back_to_class_name(self):
         class RaisingResponseError(ClientError):
@@ -1346,7 +1364,7 @@ class StsFailureStageTests(unittest.TestCase):
             _sts_error_response("AccessDenied", 403), "GetRoleCredentials"))
         line = self._run(_diag_role_config(), b)
         self.assertIn("(stage=source_credentials, ClientError code=AccessDenied "
-                      "operation=unrecognized http=403).", line)
+                      "operation=unrecognized http=403 reason=mfa_code_rejected).", line)
         self.assertEqual(self._counts(b, client), (1, 0, 0, 0))
 
     def test_role_source_frozen_credentials_error(self):
@@ -1367,7 +1385,8 @@ class StsFailureStageTests(unittest.TestCase):
         line = self._run(_diag_role_config(), b)
         self.assertEqual(line, "[get_temporary_credentials] assume_role failed for profile "
                                f"'{DIAG_PROFILE}' (stage=sts_call, ClientError "
-                               "code=AccessDenied operation=AssumeRole http=403).")
+                               "code=AccessDenied operation=AssumeRole http=403 "
+                               "reason=mfa_code_rejected).")
         self.assertEqual(self._counts(b, client), (1, 1, 1, 0))
 
     def test_role_sts_call_modeled_subclass(self):
